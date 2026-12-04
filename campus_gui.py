@@ -31,7 +31,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title(APP_TITLE)
-        root.geometry("420x400")
+        root.geometry("420x442")
         root.resizable(False, False)
 
         self.daemon_thread = None
@@ -50,6 +50,16 @@ class App:
 
     def _tk_error(self, exc, val, tb):
         core.log.error("Tk 回调异常: %s", val, exc_info=(exc, val, tb))
+
+    def _progress_start(self):
+        self.progress.config(mode="indeterminate")
+        self.progress.start(12)
+
+    def _progress_stop(self):
+        # indeterminate 模式下 stop() 会把进度块停在原地, 看起来像卡死,
+        # 切回 determinate 清空才能真正归零
+        self.progress.stop()
+        self.progress.config(mode="determinate", value=0)
 
     def _auto_start_daemon(self):
         try:
@@ -86,7 +96,7 @@ class App:
 
         self.progress = ttk.Progressbar(self.root, mode="indeterminate", length=280)
         self.progress.pack(pady=2)
-        self.progress.stop()
+        self._progress_stop()
 
         frm_btn = tk.Frame(self.root)
         frm_btn.pack(pady=10)
@@ -182,7 +192,7 @@ class App:
             return
         self.checking = True
         self.lbl_status.config(text="检测中...", fg="#666666")
-        self.progress.start(12)
+        self._progress_start()
         self.btn_check.config(state="disabled")
 
         def worker():
@@ -195,7 +205,7 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_status(self, online, loc):
-        self.progress.stop()
+        self._progress_stop()
         self.btn_check.config(state="normal")
         self.checking = False
         if online:
@@ -219,7 +229,7 @@ class App:
         self._save_cfg()
         self.btn_login.config(state="disabled")
         self.lbl_detail.config(text="正在提交认证表单...")
-        self.progress.start(12)
+        self._progress_start()
 
         def worker():
             try:
@@ -233,7 +243,7 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_login(self, ok):
-        self.progress.stop()
+        self._progress_stop()
         self.btn_login.config(state="normal")
         if ok:
             self.lbl_detail.config(text="登录成功!")
@@ -249,7 +259,7 @@ class App:
         self.btn_test.config(state="disabled")
         self.btn_login.config(state="disabled")
         self.lbl_detail.config(text="正在演练: 检测层 -> 认证层...")
-        self.progress.start(12)
+        self._progress_start()
 
         def worker():
             try:
@@ -262,7 +272,7 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_test(self, ok, msg):
-        self.progress.stop()
+        self._progress_stop()
         self.btn_test.config(state="normal")
         self.btn_login.config(state="normal")
         self.lbl_detail.config(text=msg)
