@@ -1,0 +1,34 @@
+# 含账号密码，绝对不能进版本库
+config.json
+last_query_string.txt
+
+# 运行日志
+*.log
+
+# 打包产物
+build/
+dist/
+*.exe
+*.pkg
+__pycache__/
+*.pyc
+
+# 本机备份与临时脚本
+_历史版本/
+_dist_pkg/
+_cleanup/
+_probe_lock.py
+_captcha_lab.py
+_probe_*.py
+_captcha_*.py
+
+# 含本机绝对路径的私有脚本
+_make_lnk.py
+start_hidden.vbs
+
+# 编辑器
+.vscode/
+.idea/
+
+# 本地项目记忆
+.workbuddy/
