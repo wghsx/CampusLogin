@@ -12,6 +12,8 @@ DGUT 校园网断网自动重连脚本 v3
   python campus_login.py --check    # 只检测一次并退出
   python campus_login.py --login    # 断网时登录一次并退出
   python campus_login.py --login --force   # 无视在线状态强制走一遍登录流程
+  python campus_login.py --test     # 断网测试 (在线时做无损自检, 离线时实测重连)
+  python campus_login.py --test --real     # 在线时先主动下线, 再实测等待并重连
   python campus_login.py --diag     # 断网诊断: 打印每个探测地址的真实回包
 """
 import json
@@ -53,8 +55,9 @@ _captcha_until = 0.0
 # 连续命中验证码的次数, 用来做冷却时间的指数退避
 _captcha_hits = 0
 
-# 最近一次自动登录失败的原因, 供 GUI 直接展示, 省得用户翻日志
+# 最近一次自动登录失败的原因与分类, 供 GUI/守护判断与展示
 _last_fail_reason = ""
+_last_fail_kind = ""
 
 # 登录过程串行化: 守护线程、手动登录、断网测试共用同一把锁,
 # 避免并发提交把门户的失败计数顶到出验证码
@@ -124,6 +127,8 @@ ONLINE_PROBES = [
 
 # 门户返回"已经在线"的提示词
 ALREADY_ONLINE_KEYS = ("已存在在线用户", "已在线", "已经在线", "存在在线用户")
+# 门户返回"账号/密码错误"的提示词 (遇到后不应换协议连撞, 免得把门户顶出验证码)
+AUTH_FAIL_KEYS = ("密码错误", "用户不存在", "账号不存在", "用户名或密码", "密码不正确", "认证失败")
 # 门户要求验证码的提示词
 CAPTCHA_KEYS = ("验证码", "validcode")
 
@@ -198,7 +203,7 @@ def load_config():
     if not os.path.isfile(CONFIG_PATH):
         save_config(DEFAULT_CONFIG)
         return dict(DEFAULT_CONFIG)
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+    with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
         cfg = json.load(f)
     # 兼容旧配置文件: 缺字段用默认值补齐, 不多写文件
     for k, v in DEFAULT_CONFIG.items():
@@ -488,17 +493,35 @@ def save_cached_qs(qs):
         pass
 
 
-def discover_portal_url(cfg, verbose=False):
-    """断网时找到门户 URL / 本次会话参数
-    返回 (portal_url, query_string), 都可能为空串"""
+def _is_online_response(status, final_url, body, loc, portal_host):
+    """单次探测回包是否明确表明当前已在线"""
+    if status == 204:
+        return True
+    if status == 200 and ("Microsoft Connect Test" in body or "<TITLE>Success</TITLE>" in body):
+        return True
+    for u in (loc or "", final_url or ""):
+        if "redirectortosuccess" in u or "success.jsp" in u:
+            return True
+    return False
+
+
+def discover_portal_detail(cfg, verbose=False):
+    """断网时探测门户 URL 与本次会话参数
+    返回 (portal_url, query_string, seen_online)"""
     host = cfg["portal_host"]
     probes = [cfg["check_url"]] + [u for u in PROBE_URLS if u != cfg["check_url"]]
     direct = ["http://%s/" % host,
               "http://%s/eportal/index.jsp" % host,
               "https://%s/eportal/index.jsp" % host]
 
+    seen_online = False
     for url in probes + direct:
-        status, final_url, body, loc = http_get_retry(url, timeout=6)
+        # 纯 IP 探测在部分校园网出口会丢包超时, 单次短超时即可, 避免拖慢整轮探测
+        is_ip_probe = url.startswith(("http://1.1.1.1", "http://223.5.5.5"))
+        status, final_url, body, loc = http_get_retry(
+            url, timeout=3 if is_ip_probe else 5, tries=1 if is_ip_probe else 2)
+        if _is_online_response(status, final_url, body, loc, host):
+            seen_online = True
         cands = [clean_url(loc),
                  clean_url(final_url) if is_portal_url(final_url) else "",
                  find_portal_url(body, host)]
@@ -508,10 +531,17 @@ def discover_portal_url(cfg, verbose=False):
                      url, status, (loc or "-")[:70], len(body), "有" if body_qs else "无")
         for c in cands:
             if is_portal_url(c):
-                return c, extract_query_string(c)
+                return c, extract_query_string(c), seen_online
         if body_qs:
-            return "", body_qs
-    return "", ""
+            return "", body_qs, seen_online
+    return "", "", seen_online
+
+
+def discover_portal_url(cfg, verbose=False):
+    """断网时找到门户 URL / 本次会话参数
+    返回 (portal_url, query_string), 都可能为空串"""
+    portal_url, qs, _ = discover_portal_detail(cfg, verbose=verbose)
+    return portal_url, qs
 
 
 def do_login(cfg, query_string, scheme):
@@ -573,7 +603,7 @@ def do_login(cfg, query_string, scheme):
 
 
 def classify_result(result):
-    """把门户返回分类: success / already(已在线) / captcha(要验证码) / badparam / fail"""
+    """把门户返回分类: success / already / captcha / badparam / auth_fail / transport / fail"""
     res = str(result.get("result", "")).lower()
     msg = str(result.get("message") or result.get("msg") or "").strip()
     if res == "success":
@@ -587,6 +617,10 @@ def classify_result(result):
         return "captcha", msg
     if "设备未注册" in msg:
         return "badparam", msg
+    if any(k in msg for k in AUTH_FAIL_KEYS):
+        return "auth_fail", msg
+    if res in ("error", "unknown"):
+        return "transport", msg
     return "fail", msg
 
 
@@ -596,16 +630,31 @@ def try_reconnect(cfg, verbose=False):
         return _try_reconnect_impl(cfg, verbose)
 
 
-def _fail(reason):
-    """记录失败原因并返回 False, 让 GUI 能直接显示, 不用翻日志"""
-    global _last_fail_reason
+def _fail(reason, kind="fail"):
+    """记录失败原因与分类并返回 False, 让 GUI/守护可精准处理"""
+    global _last_fail_reason, _last_fail_kind
     _last_fail_reason = reason or "未知原因"
+    _last_fail_kind = kind or "fail"
     return False
+
+
+def _succeed():
+    """清理失败与验证码命中状态"""
+    global _last_fail_reason, _last_fail_kind, _captcha_hits
+    _last_fail_reason = ""
+    _last_fail_kind = ""
+    _captcha_hits = 0
+    return True
 
 
 def last_fail_reason():
     """最近一次自动登录失败的原因 (空串表示没有失败记录)"""
     return _last_fail_reason
+
+
+def last_fail_kind():
+    """最近一次自动登录失败的类型 (auth_fail / captcha / online / no_param / transport / fail)"""
+    return _last_fail_kind
 
 
 def _enter_captcha_cooldown(cfg, why):
@@ -615,13 +664,16 @@ def _enter_captcha_cooldown(cfg, why):
     delay = _captcha_backoff(cfg)
     _captcha_until = time.time() + delay
     log.error("%s, 已重建会话, %d 秒后重试", why, delay)
-    return _fail("%s, %d 秒后自动重试" % (why, delay))
+    return _fail("%s, %d 秒后自动重试" % (why, delay), kind="captcha")
 
 
 def _try_reconnect_impl(cfg, verbose=False):
     """断网后的完整自动认证流程
-    设计原则: 每次最多尝试 2 次登录, 避免把门户打到出验证码"""
-    global _captcha_until, _captcha_hits, _last_fail_reason
+    设计原则: 每次最多尝试 2 次登录, 账号密码错误立即止损, 避免把门户打到出验证码"""
+    global _captcha_until
+
+    if not (cfg.get("username") or "").strip() or not cfg.get("password"):
+        return _fail("请先填写学号和密码", kind="auth_fail")
 
     remain = int(_captcha_until - time.time())
     if remain > 0:
@@ -630,16 +682,16 @@ def _try_reconnect_impl(cfg, verbose=False):
             reset_session()
             if captcha_active(cfg):
                 log.warning("换会话后门户仍要求验证码, 继续等待 %d 秒", remain)
-                return _fail("门户要求验证码, 请手动登录一次 (%d 秒后重试)" % remain)
+                return _fail("门户要求验证码, 请手动登录一次 (%d 秒后重试)" % remain, kind="captcha")
         log.info("验证码限制已解除, 提前恢复自动重连")
         _captcha_until = 0.0
 
-    portal_url, fresh_qs = discover_portal_url(cfg, verbose=verbose)
+    portal_url, fresh_qs, seen_online = discover_portal_detail(cfg, verbose=verbose)
     if fresh_qs:
         log.info("已获取本次会话参数 (%d 字符)%s",
                  len(fresh_qs), " 含门户URL" if portal_url else " (来自响应体内嵌)")
     else:
-        log.warning("未能抓取到门户参数, 只能尝试缓存参数")
+        log.warning("未能抓取到门户参数%s", " (当前网络在线)" if seen_online else ", 只能尝试缓存参数")
 
     # 先访问门户页, 让服务端下发会话 Cookie (pageInfo / login 都依赖 JSESSIONID)
     warm_url = portal_url
@@ -657,8 +709,11 @@ def _try_reconnect_impl(cfg, verbose=False):
         if q and all(q != c for c, _ in candidates):
             candidates.append((q, tag))
     if not candidates:
+        if seen_online:
+            log.info("当前网络已在线, 门户未返回登录参数")
+            return _fail("当前已处于在线状态，门户未下发登录参数", kind="online")
         log.error("没有任何可用参数, 无法登录")
-        return _fail("抓不到门户会话参数, 请打开浏览器访问一次任意网页再试")
+        return _fail("抓不到门户会话参数，若刚在网页端主动下线请等待约 1 分钟再试，或打开浏览器访问任意网页", kind="no_param")
 
     scheme = "https" if (portal_url or "").startswith("https") else "http"
     alt_scheme = "http" if scheme == "https" else "https"
@@ -675,21 +730,21 @@ def _try_reconnect_impl(cfg, verbose=False):
         log.info("[%s/%s] 登录接口返回: %s", scheme, tag, msg or kind)
 
         if kind == "success":
-            _last_fail_reason = ""
-            _captcha_hits = 0
             save_cached_qs(qs)
-            return True
+            return _succeed()
         if kind == "already":
             # 门户说已经在线了, 说明其实没断, 直接算成功
             log.info("门户提示已存在在线用户, 视为在线")
-            _last_fail_reason = ""
-            _captcha_hits = 0
-            return True
+            return _succeed()
         if kind == "captcha":
             return _enter_captcha_cooldown(cfg, "门户要求验证码")
+        if kind == "auth_fail":
+            return _fail("账号或密码错误: %s" % (msg or "请核对学号与密码"), kind="auth_fail")
         if kind == "badparam":
             continue  # 参数过期, 换下一个候选
-        # 传输类失败: 换协议再试一次
+        if kind != "transport":
+            break  # 门户已返回明确业务拒绝, 不再换协议盲撞
+        # 传输/握手类失败: 换协议再试一次
         if attempts < 2:
             attempts += 1
             result = do_login(cfg, qs, alt_scheme)
@@ -699,16 +754,16 @@ def _try_reconnect_impl(cfg, verbose=False):
             if kind in ("success", "already"):
                 if kind == "success":
                     save_cached_qs(qs)
-                _last_fail_reason = ""
-                _captcha_hits = 0
-                return True
+                return _succeed()
             if kind == "captcha":
                 return _enter_captcha_cooldown(cfg, "门户要求验证码")
+            if kind == "auth_fail":
+                return _fail("账号或密码错误: %s" % (msg or "请核对学号与密码"), kind="auth_fail")
     # 本轮都以普通失败收场, 但服务端的失败计数可能已经顶到阈值,
     # 用 pageInfo 复查一次, 免得下一轮白白多撞一次把状态拖得更死
     if captcha_active(cfg):
         return _enter_captcha_cooldown(cfg, "连续失败触发了门户验证码")
-    return _fail(last_msg or "门户拒绝了本次登录 (%s)" % last_kind)
+    return _fail(last_msg or "门户拒绝了本次登录 (%s)" % last_kind, kind=last_kind)
 
 
 def captcha_remaining():
@@ -730,21 +785,149 @@ def _captcha_backoff(cfg):
 
 # 测试专用的不可达地址 (127.0.0.1:9 是 discard 端口, 本机没有服务监听)
 DEAD_CHECK_URL = "http://127.0.0.1:9/generate_204"
+_USER_INDEX_RE = re.compile(r"userIndex=([A-Za-z0-9_.-]+)")
 
 
-def offline_test(cfg, verbose=True):
-    """断网测试: 不真的拔网线, 而是把两段链路分别验证一遍
+def fetch_user_index(cfg):
+    """在线状态下从 redirectortosuccess.jsp 提取当前会话的 userIndex"""
+    host = cfg["portal_host"]
+    for scheme in ("https", "http"):
+        url = "%s://%s/eportal/redirectortosuccess.jsp" % (scheme, host)
+        status, final_url, body, loc = http_get(url, timeout=6, follow_redirects=True)
+        for text in (final_url, loc, body):
+            m = _USER_INDEX_RE.search(text or "")
+            if m:
+                return m.group(1)
+    return ""
 
-    第一段 检测层 —— 用不可达地址喂给 is_online, 确认它给出"离线";
-           这一段验证的是"网断了程序能发现", 不碰真实网络
-    第二段 认证层 —— 照常发现门户、拉公钥、加密密码、提交;
-           这一段验证的是"发现了之后能自己连回去"
+
+def portal_logout(cfg, user_index):
+    """向门户提交主动下线请求, 返回 (是否返回成功, 提示信息)"""
+    if not user_index:
+        return False, "缺少 userIndex"
+    host = cfg["portal_host"]
+    body = urlparse.urlencode({"userIndex": user_index}).encode()
+    last_err = ""
+    for scheme in ("https", "http"):
+        url = "%s://%s/eportal/InterFace.do?method=logout" % (scheme, host)
+        req = urlrequest.Request(url, data=body, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Referer": "%s://%s/eportal/success.jsp" % (scheme, host),
+        })
+        try:
+            with _opener_follow.open(req, timeout=8) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+            data = json.loads(raw)
+            ok = str(data.get("result", "")).lower() == "success"
+            msg = str(data.get("message") or data.get("msg") or data.get("result") or "").strip()
+            log.info("[下线] %s -> result=%s msg=%s", scheme, data.get("result"), msg)
+            return ok, msg
+        except (HTTPError, URLError, OSError, ValueError) as e:
+            last_err = str(e)
+    return False, last_err or "下线请求失败"
+
+
+def check_portal_reachable(cfg):
+    """检查直连门户的 HTTP/HTTPS(SECLEVEL=1) 与基本连通性"""
+    host = cfg["portal_host"]
+    for scheme in ("https", "http"):
+        url = "%s://%s/eportal/redirectortosuccess.jsp" % (scheme, host)
+        status, _final, _body, _loc = http_get(url, timeout=6, follow_redirects=True)
+        if status in (200, 302):
+            return True, "%s 连通正常 (%s)" % (scheme.upper(), status)
+    return False, "无法直连门户 %s (请检查校园网连接或代理设置)" % host
+
+
+def _wait_and_reconnect(cfg, started, detect_ms, verbose=True, wait_seconds=75, status_cb=None):
+    """离线状态下的实测重连流程, 兼容网页端主动下线后约 1 分钟释放会话的冷却窗口"""
+    def _emit(msg):
+        if status_cb:
+            status_cb(msg)
+
+    deadline = time.time() + max(10, wait_seconds)
+    login_attempts = 0
+    tried_without_fresh = False
+
+    while True:
+        # 1) 先看是否已恢复在线
+        if is_online(cfg)[0]:
+            cost = time.time() - started
+            log.info("[测试] 网络已恢复在线, 总耗时 %.1f 秒", cost)
+            return True, "测试通过: 检测 %.0f ms + 重连成功 (总耗时 %.1f 秒)" % (detect_ms, cost)
+
+        portal_url, fresh_qs, _ = discover_portal_detail(cfg, verbose=verbose)
+        should_try = bool(fresh_qs) or not tried_without_fresh
+        if should_try:
+            if not fresh_qs:
+                tried_without_fresh = True
+            _emit("正在抓取门户参数并加密提交认证...")
+            ok = try_reconnect(cfg, verbose=verbose)
+            kind = last_fail_kind()
+            if ok:
+                # 部分网关认证通过后需 1 秒放行流量
+                if not is_online(cfg)[0]:
+                    time.sleep(1.5)
+                cost = time.time() - started
+                log.info("[测试] 认证层通过, 总耗时 %.1f 秒", cost)
+                return True, "测试通过: 检测 %.0f ms + 真实重连成功 (总耗时 %.1f 秒)" % (detect_ms, cost)
+
+            if kind in ("auth_fail", "captcha"):
+                log.warning("[测试] 停止重试 (%s): %s", kind, _last_fail_reason)
+                return False, "测试失败: %s" % _last_fail_reason
+
+            if kind not in ("no_param", "online"):
+                login_attempts += 1
+                if login_attempts >= 2:
+                    return False, "测试失败: %s（已停止重试以免触发验证码；若刚主动下线请满 1 分钟后再试）" % _last_fail_reason
+
+        rem = int(deadline - time.time())
+        if rem <= 0:
+            break
+
+        step = 15 if login_attempts > 0 else 4
+        wait_step = min(step, rem)
+        for left in range(wait_step, 0, -1):
+            total_left = int(deadline - time.time())
+            if login_attempts > 0:
+                _emit("门户暂未放行 (%s), 等待冷却后重试 (%d 秒)..." % (_last_fail_reason[:24], total_left))
+            else:
+                _emit("当前离线，等待网关释放并下发门户参数 (剩余等待 %d 秒)..." % total_left)
+            time.sleep(1)
+
+    cost = time.time() - started
+    reason = _last_fail_reason or "等待 %d 秒仍未抓到门户会话参数" % wait_seconds
+    log.warning("[测试] 认证层超时失败: %s (总耗时 %.1f 秒)", reason, cost)
+    return False, "测试失败: %s" % reason
+
+
+def offline_test(cfg, verbose=True, allow_logout=False, status_cb=None, wait_seconds=75):
+    """断网测试
+
+    第一段 检测层 —— 用不可达地址喂给 is_online, 确认"网断了程序能发现"
+    第二段 认证层 ——
+      - 若当前本就离线 (含刚在网页端主动下线): 等待门户释放并实测完整重连 (兼容 ~1 分钟冷却)
+      - 若当前在线且 allow_logout=True: 先向门户申请下线, 再等待并实测自动重连
+      - 若当前在线且 allow_logout=False: 做不断网自检 (检测层 + 门户连通 + 公钥加密), 如实告知在线不校验密码
 
     返回 (是否通过, 给用户看的摘要)
     """
-    started = time.time()
-    log.info("[测试] 开始断网测试")
+    def _emit(msg):
+        log.info("[测试] %s", msg)
+        if status_cb:
+            status_cb(msg)
 
+    started = time.time()
+    _emit("开始断网测试")
+
+    if not (cfg.get("username") or "").strip() or not cfg.get("password"):
+        return False, "请先填写学号和密码，再进行断网测试"
+
+    rem = captcha_remaining()
+    if rem > 0 and captcha_active(cfg):
+        return False, "门户处于验证码冷却中 (剩余 %d 秒)，请先手动登录一次解除" % rem
+
+    _emit("第 1/2 步: 验证断网检测层...")
     t0 = time.time()
     online, _ = is_online(cfg, urls=[DEAD_CHECK_URL])
     detect_ms = (time.time() - t0) * 1000
@@ -753,17 +936,54 @@ def offline_test(cfg, verbose=True):
         return False, "检测层异常: 不可达地址被误判为在线"
     log.info("[测试] 检测层正常: 不可达地址判为离线 (%.0f ms)", detect_ms)
 
-    log.info("[测试] 认证层开始")
-    ok = try_reconnect(cfg, verbose=verbose)
-    cost = time.time() - started
+    _emit("第 2/2 步: 检查当前真实网络状态...")
+    real_online, _ = is_online(cfg)
+    if real_online and not allow_logout:
+        _emit("当前已在线，正在验证门户连通与本地加密 (不断网)...")
+        ok_reach, reach_msg = check_portal_reachable(cfg)
+        if not ok_reach:
+            return False, "检测层正常 (%.0f ms)，但%s" % (detect_ms, reach_msg)
 
-    if ok:
-        log.info("[测试] 认证层通过, 总耗时 %.1f 秒", cost)
-        return True, "测试通过: 检测+认证 %.1f 秒" % cost
+        # 若有缓存参数, 顺带只读拉取一次公钥并验证本地 RSA 加密流程, 不发 login 请求
+        qs_cached = load_cached_qs()
+        crypto_note = ""
+        if qs_cached:
+            info = fetch_page_info(cfg, qs_cached, "https")
+            mod_hex = info.get("publicKeyModulus") or ""
+            exp_hex = info.get("publicKeyExponent") or ""
+            if mod_hex and exp_hex:
+                rsa_encrypt_password(cfg["password"], get_mac_from_query_string(qs_cached), exp_hex, mod_hex)
+                crypto_note = " + RSA公钥加密自检通过"
+        return True, (
+            "不断网自检通过: 检测层 %.0f ms (%s%s)。"
+            "当前处于在线状态，门户在线时不校验密码；如需验证真实断网重连，请重新点「断网测试」并选择主动下线实测"
+        ) % (detect_ms, reach_msg, crypto_note)
 
-    reason = _last_fail_reason or "未知原因"
-    log.warning("[测试] 认证层失败: %s (总耗时 %.1f 秒)", reason, cost)
-    return False, "测试失败: %s" % reason
+    if real_online and allow_logout:
+        _emit("正在获取在线会话并向门户申请下线...")
+        ui = fetch_user_index(cfg)
+        if not ui:
+            return False, "未获取到当前会话 userIndex，请先在网页端点击下线后再试"
+        ok_out, out_msg = portal_logout(cfg, ui)
+        if not ok_out:
+            log.warning("[测试] 下线接口返回非 success: %s (继续轮询确认是否已断开)", out_msg)
+
+        # 等待网关真实踢线 (最多 18 秒; 若仍在线说明网关未断开)
+        dropped = False
+        for i in range(9):
+            _emit("已提交下线请求，等待网关断开连接 (%d 秒)..." % (i * 2))
+            time.sleep(2)
+            if not is_online(cfg)[0]:
+                dropped = True
+                break
+        if not dropped:
+            return False, (
+                "已提交下线请求 (%s)，但 18 秒内网络仍保持在线；"
+                "可在网页端手动点击「下线」后，再点「断网测试」验证自动重连"
+            ) % (out_msg or "无返回信息")
+
+    return _wait_and_reconnect(
+        cfg, started, detect_ms, verbose=verbose, wait_seconds=wait_seconds, status_cb=status_cb)
 
 
 def diagnose(cfg):
@@ -803,6 +1023,12 @@ def main():
             log.info("门户地址: %s", loc[:150])
         return
 
+    if "--test" in sys.argv:
+        real = "--real" in sys.argv
+        ok, msg = offline_test(cfg, verbose=True, allow_logout=real)
+        log.info("断网测试结果: %s | %s", "通过" if ok else "失败", msg)
+        sys.exit(0 if ok else 1)
+
     if "--login" in sys.argv:
         online, loc = is_online(cfg)
         log.info("当前网络状态: %s", "在线" if online else "离线")
@@ -834,12 +1060,18 @@ def main():
                     fail_count = 0
                 else:
                     fail_count += 1
-                    log.warning("重连失败 (第 %d 次)", fail_count)
+                    log.warning("重连失败 (第 %d 次) | %s", fail_count, _last_fail_reason)
             last_online = online
         except Exception as e:
             log.exception("发生异常: %s", e)
-        # 断网时用更短的间隔快速重试
-        time.sleep(cfg["check_interval"] if last_online else cfg.get("retry_interval", 8))
+        # 断网时用更短的间隔快速重试; 账号密码错误时降频防反复撞门户
+        if last_online:
+            sleep_sec = cfg["check_interval"]
+        elif last_fail_kind() == "auth_fail":
+            sleep_sec = max(cfg["check_interval"], 120)
+        else:
+            sleep_sec = cfg.get("retry_interval", 8)
+        time.sleep(sleep_sec)
 
 
 if __name__ == "__main__":
