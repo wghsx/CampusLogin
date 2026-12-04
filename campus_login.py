@@ -50,11 +50,13 @@ log = logging.getLogger("campus")
 
 # 门户要求验证码后的冷却截止时间戳 (0 表示无冷却)
 _captcha_until = 0.0
+# 连续命中验证码的次数, 用来做冷却时间的指数退避
+_captcha_hits = 0
 
 # 最近一次自动登录失败的原因, 供 GUI 直接展示, 省得用户翻日志
 _last_fail_reason = ""
 
-# 登录过程串行化: 守护线程、手动登录、断网演练共用同一把锁,
+# 登录过程串行化: 守护线程、手动登录、断网测试共用同一把锁,
 # 避免并发提交把门户的失败计数顶到出验证码
 _login_lock = threading.Lock()
 
@@ -81,6 +83,24 @@ _PASS = (urlrequest.ProxyHandler({}), _cookie_handler,
          urlrequest.HTTPSHandler(context=_SSL_CTX))
 _opener_noredirect = urlrequest.build_opener(_NoRedirect, *_PASS)
 _opener_follow = urlrequest.build_opener(*_PASS)
+
+
+def reset_session():
+    """重建 cookie 会话
+
+    门户的验证码标记是挂在 JSESSIONID 上的 (实测: 同一个会话连续失败 3 次后
+    pageInfo.validCodeUrl 非空, 且等了 12 分钟以上仍不放行; 换新会话立刻恢复为空)。
+    与其干等它过期, 不如直接换一个干净会话。
+    失败次数本身是按 IP 记的, 换会话不能洗掉这个, 但至少不会被验证码堵死。
+    """
+    global _jar, _cookie_handler, _PASS, _opener_noredirect, _opener_follow
+    _jar = http.cookiejar.CookieJar()
+    _cookie_handler = urlrequest.HTTPCookieProcessor(_jar)
+    _PASS = (urlrequest.ProxyHandler({}), _cookie_handler,
+             urlrequest.HTTPSHandler(context=_SSL_CTX))
+    _opener_noredirect = urlrequest.build_opener(_NoRedirect, *_PASS)
+    _opener_follow = urlrequest.build_opener(*_PASS)
+    log.info("已重建门户会话, 清掉会话级验证码标记")
 
 # 会触发门户劫持的探测地址 (覆盖 Windows NCSI / Apple / Firefox / Google / 纯 IP)
 PROBE_URLS = [
@@ -348,6 +368,19 @@ def fetch_page_info(cfg, query_string, scheme="https"):
         return {}
 
 
+def captcha_active(cfg, query_string=None, scheme="https"):
+    """门户当前是否还在要验证码
+
+    pageInfo 返回的 validCodeUrl 非空, 说明这个会话已经被要求输验证码。
+    pageInfo 是只读查询, 不消耗失败次数, 拿来当探针不会把状态拖得更糟。
+    """
+    qs = query_string or load_cached_qs() or fallback_query_string(cfg)
+    if not qs:
+        return False
+    info = fetch_page_info(cfg, qs, scheme)
+    return bool((info or {}).get("validCodeUrl"))
+
+
 def find_portal_url(text, portal_host):
     """从响应体里找出门户地址"""
     if not text:
@@ -388,7 +421,7 @@ def is_online(cfg, urls=None):
     """返回 (是否在线, 断网时的门户重定向URL)
     多路投票: 任何一个检测点明确"在线"就算在线;
     全部拿不到在线证据才判离线 (避免单个域名 DNS 抽风就误判断网)
-    urls 可显式指定检测点, 断网演练用它隔离真实网络结果"""
+    urls 可显式指定检测点, 断网测试用它隔离真实网络结果"""
     portal_hint = ""
     if not urls:
         urls = [cfg["check_url"]] + ONLINE_PROBES + [cfg["fallback_check_url"]]
@@ -492,6 +525,9 @@ def do_login(cfg, query_string, scheme):
     password = cfg["password"]
     encrypt_flag = "false"
     info = fetch_page_info(cfg, query_string, scheme)
+    if (info or {}).get("validCodeUrl"):
+        # 当前会话已被标记要验证码, 再提交只会白送一次失败计数
+        return {"result": "captcha_required", "msg": "门户要求验证码"}
     if str(info.get("passwordEncrypt", "")).strip().lower() == "true":
         mod_hex = info.get("publicKeyModulus") or ""
         exp_hex = info.get("publicKeyExponent") or ""
@@ -542,6 +578,8 @@ def classify_result(result):
     msg = str(result.get("message") or result.get("msg") or "").strip()
     if res == "success":
         return "success", msg
+    if res == "captcha_required":
+        return "captcha", msg
     low = msg.lower()
     if any(k in msg for k in ALREADY_ONLINE_KEYS):
         return "already", msg
@@ -570,15 +608,31 @@ def last_fail_reason():
     return _last_fail_reason
 
 
+def _enter_captcha_cooldown(cfg, why):
+    """进入验证码冷却: 先换会话, 再按退避排下一次重试"""
+    global _captcha_until
+    reset_session()
+    delay = _captcha_backoff(cfg)
+    _captcha_until = time.time() + delay
+    log.error("%s, 已重建会话, %d 秒后重试", why, delay)
+    return _fail("%s, %d 秒后自动重试" % (why, delay))
+
+
 def _try_reconnect_impl(cfg, verbose=False):
     """断网后的完整自动认证流程
     设计原则: 每次最多尝试 2 次登录, 避免把门户打到出验证码"""
-    global _captcha_until, _last_fail_reason
+    global _captcha_until, _captcha_hits, _last_fail_reason
 
     remain = int(_captcha_until - time.time())
     if remain > 0:
-        log.warning("门户处于验证码状态, 暂停自动登录 %d 秒 (手动登录一次可解除)", remain)
-        return _fail("门户要求验证码, 请手动登录一次 (%d 秒后自动恢复)" % remain)
+        # 验证码标记挂在会话上, 先换一个新会话试试, 换完就放行说明只是会话级限制
+        if captcha_active(cfg):
+            reset_session()
+            if captcha_active(cfg):
+                log.warning("换会话后门户仍要求验证码, 继续等待 %d 秒", remain)
+                return _fail("门户要求验证码, 请手动登录一次 (%d 秒后重试)" % remain)
+        log.info("验证码限制已解除, 提前恢复自动重连")
+        _captcha_until = 0.0
 
     portal_url, fresh_qs = discover_portal_url(cfg, verbose=verbose)
     if fresh_qs:
@@ -622,19 +676,17 @@ def _try_reconnect_impl(cfg, verbose=False):
 
         if kind == "success":
             _last_fail_reason = ""
+            _captcha_hits = 0
             save_cached_qs(qs)
             return True
         if kind == "already":
             # 门户说已经在线了, 说明其实没断, 直接算成功
             log.info("门户提示已存在在线用户, 视为在线")
             _last_fail_reason = ""
+            _captcha_hits = 0
             return True
         if kind == "captcha":
-            _captcha_until = time.time() + cfg.get("captcha_cooldown", 600)
-            log.error("门户要求验证码: 自动登录暂停 %s 秒. "
-                      "请手动打开一次验证页并登录, 之后自动重连会恢复",
-                      cfg.get("captcha_cooldown", 600))
-            return _fail("门户要求验证码, 请手动登录一次后自动恢复")
+            return _enter_captcha_cooldown(cfg, "门户要求验证码")
         if kind == "badparam":
             continue  # 参数过期, 换下一个候选
         # 传输类失败: 换协议再试一次
@@ -648,12 +700,14 @@ def _try_reconnect_impl(cfg, verbose=False):
                 if kind == "success":
                     save_cached_qs(qs)
                 _last_fail_reason = ""
+                _captcha_hits = 0
                 return True
             if kind == "captcha":
-                _captcha_until = time.time() + cfg.get("captcha_cooldown", 600)
-                log.error("门户要求验证码: 自动登录暂停 %s 秒",
-                          cfg.get("captcha_cooldown", 600))
-                return _fail("门户要求验证码, 请手动登录一次后自动恢复")
+                return _enter_captcha_cooldown(cfg, "门户要求验证码")
+    # 本轮都以普通失败收场, 但服务端的失败计数可能已经顶到阈值,
+    # 用 pageInfo 复查一次, 免得下一轮白白多撞一次把状态拖得更死
+    if captcha_active(cfg):
+        return _enter_captcha_cooldown(cfg, "连续失败触发了门户验证码")
     return _fail(last_msg or "门户拒绝了本次登录 (%s)" % last_kind)
 
 
@@ -662,12 +716,24 @@ def captcha_remaining():
     return max(0, int(_captcha_until - time.time()))
 
 
-# 演练专用的不可达地址 (127.0.0.1:9 是 discard 端口, 本机没有服务监听)
+def _captcha_backoff(cfg):
+    """验证码冷却时长: 按连续命中次数指数退避
+
+    第一次只等 60 秒 —— 验证码标记挂在会话上, 换会话通常立刻就能过;
+    真遇上按 IP 记的硬限制才会一次次撞上, 这时退避逐步拉到 captcha_cooldown。
+    """
+    global _captcha_hits
+    _captcha_hits += 1
+    cap = max(60, int(cfg.get("captcha_cooldown", 600)))
+    return min(cap, 60 * (2 ** (_captcha_hits - 1)))
+
+
+# 测试专用的不可达地址 (127.0.0.1:9 是 discard 端口, 本机没有服务监听)
 DEAD_CHECK_URL = "http://127.0.0.1:9/generate_204"
 
 
 def offline_test(cfg, verbose=True):
-    """断网演练: 不真的拔网线, 而是把两段链路分别验证一遍
+    """断网测试: 不真的拔网线, 而是把两段链路分别验证一遍
 
     第一段 检测层 —— 用不可达地址喂给 is_online, 确认它给出"离线";
            这一段验证的是"网断了程序能发现", 不碰真实网络
@@ -677,27 +743,27 @@ def offline_test(cfg, verbose=True):
     返回 (是否通过, 给用户看的摘要)
     """
     started = time.time()
-    log.info("[演练] 开始断网演练")
+    log.info("[测试] 开始断网测试")
 
     t0 = time.time()
     online, _ = is_online(cfg, urls=[DEAD_CHECK_URL])
     detect_ms = (time.time() - t0) * 1000
     if online:
-        log.error("[演练] 检测层异常: 不可达地址仍被判为在线")
+        log.error("[测试] 检测层异常: 不可达地址仍被判为在线")
         return False, "检测层异常: 不可达地址被误判为在线"
-    log.info("[演练] 检测层正常: 不可达地址判为离线 (%.0f ms)", detect_ms)
+    log.info("[测试] 检测层正常: 不可达地址判为离线 (%.0f ms)", detect_ms)
 
-    log.info("[演练] 认证层开始")
+    log.info("[测试] 认证层开始")
     ok = try_reconnect(cfg, verbose=verbose)
     cost = time.time() - started
 
     if ok:
-        log.info("[演练] 认证层通过, 总耗时 %.1f 秒", cost)
-        return True, "演练通过: 检测+认证 %.1f 秒" % cost
+        log.info("[测试] 认证层通过, 总耗时 %.1f 秒", cost)
+        return True, "测试通过: 检测+认证 %.1f 秒" % cost
 
     reason = _last_fail_reason or "未知原因"
-    log.warning("[演练] 认证层失败: %s (总耗时 %.1f 秒)", reason, cost)
-    return False, "演练失败: %s" % reason
+    log.warning("[测试] 认证层失败: %s (总耗时 %.1f 秒)", reason, cost)
+    return False, "测试失败: %s" % reason
 
 
 def diagnose(cfg):

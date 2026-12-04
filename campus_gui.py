@@ -113,7 +113,7 @@ class App:
                                     width=12, command=self._toggle_daemon)
         self.btn_daemon.grid(row=1, column=0, padx=6, pady=10)
 
-        self.btn_test = tk.Button(frm_btn, text="断网演练", font=BTN_FONT,
+        self.btn_test = tk.Button(frm_btn, text="断网测试", font=BTN_FONT,
                                   width=12, command=self._offline_test)
         self.btn_test.grid(row=1, column=1, padx=6, pady=10)
 
@@ -254,19 +254,19 @@ class App:
             self.lbl_detail.config(text="登录失败: %s" % reason)
             messagebox.showerror("失败", "登录失败:\n%s" % reason)
 
-    # ---------- 断网演练 ----------
+    # ---------- 断网测试 ----------
     def _offline_test(self):
         self.btn_test.config(state="disabled")
         self.btn_login.config(state="disabled")
-        self.lbl_detail.config(text="正在演练: 检测层 -> 认证层...")
+        self.lbl_detail.config(text="正在测试: 检测层 -> 认证层...")
         self._progress_start()
 
         def worker():
             try:
                 ok, msg = core.offline_test(core.load_config(), verbose=True)
             except Exception as e:
-                core.log.exception("[演练] 异常")
-                ok, msg = False, "演练异常: %s" % e
+                core.log.exception("[测试] 异常")
+                ok, msg = False, "测试异常: %s" % e
             self.root.after(0, lambda: self._apply_test(ok, msg))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -277,9 +277,9 @@ class App:
         self.btn_login.config(state="normal")
         self.lbl_detail.config(text=msg)
         if ok:
-            messagebox.showinfo("断网演练", msg)
+            messagebox.showinfo("断网测试", msg)
         else:
-            messagebox.showwarning("断网演练", msg)
+            messagebox.showwarning("断网测试", msg)
 
     # ---------- 守护 ----------
     def _toggle_daemon(self):
