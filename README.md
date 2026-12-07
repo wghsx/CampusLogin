@@ -38,6 +38,7 @@
 | **双模式断网测试** | 在线时支持「不断网自检」或「向门户申请下线并实测重连」；离线时自动兼容网页端下线后约 1 分钟释放会话的冷却窗口 |
 | **防验证码风控** | 账号或密码错误立即止损并降频，绝不连撞门户；触发图形验证码后自动重建 `JSESSIONID` 会话并按 `60s -> 120s -> ...` 指数退避 |
 | **开机自动启动** | 窗口内一键勾选，写入当前用户注册表 `HKCU\...\Run`，无需管理员权限，随时可关闭 |
+| **一键安装包** | 安装包默认装在 D 盘或 E 盘，可自选目录，自动创建桌面快捷方式；卸载时清理配置、日志与开机自启项 |
 | **绿色便携免安装** | 单文件 `.exe` 开箱即用；配置与日志落盘同目录，无写权限时自动回退至 `%LOCALAPPDATA%\CampusLogin` |
 
 ## 🖼 界面预览
@@ -48,17 +49,26 @@
 
 ## 🚀 快速开始
 
-### 方式一：直接使用打包版（推荐）
+### 方式一：安装包（推荐）
 
-1. 前往 [Releases 页面](https://github.com/wghsx/CampusLogin/releases/latest) 下载最新版（可直接下载 [CampusLogin.exe](https://github.com/wghsx/CampusLogin/releases/latest/download/CampusLogin.exe) 或便携压缩包）
+1. 前往 [Releases 页面](https://github.com/wghsx/CampusLogin/releases/latest) 下载 [CampusLogin-Setup.exe](https://github.com/wghsx/CampusLogin/releases/latest/download/CampusLogin-Setup.exe)
+2. 双击安装：默认选中第一个非系统盘的 `CampusLogin` 文件夹（优先 D 盘、E 盘），也可以点「浏览」自选；安装向导会提示不建议装在 C 盘
+3. 保持「创建桌面快捷方式」勾选，安装完成后从桌面快捷方式启动
+4. 在「账号设置」中填入学号与校园网密码，点「启动守护」后断网会自动重连；需要开机后台驻留时勾选「开机自动启动」
+
+> 卸载时会一并删除安装目录里的 `config.json`、`campus_login.log` 以及开机自启注册表项，避免明文密码残留。
+
+### 方式二：便携版（免安装）
+
+1. 从 [Releases 页面](https://github.com/wghsx/CampusLogin/releases/latest) 下载 [CampusLogin.exe](https://github.com/wghsx/CampusLogin/releases/latest/download/CampusLogin.exe) 或便携压缩包
 2. 将 `CampusLogin.exe` 放到固定、可写的目录（例如 `D:\Tools\CampusLogin\`，请勿放在 `C:\Program Files` 等只读目录）
-3. 双击打开，在「账号设置」中填入学号与校园网密码（程序打开即自动进入守护状态）
+3. 双击打开，在「账号设置」中填入学号与校园网密码，再点「启动守护」
 4. 如需开机后台驻留，勾选「开机自动启动」即可
 
 > [!TIP]
 > 首次配置完成后，建议点击一次「断网测试」验证整条链路。当前处于在线状态时，可选择**仅做不断网自检**，或**主动向门户下线并实测真实重连**。
 
-### 方式二：源码运行与命令行
+### 方式三：源码运行与命令行
 
 ```bash
 # 启动图形界面
@@ -158,7 +168,13 @@ flowchart LR
 pyinstaller CampusLogin.spec --noconfirm
 ```
 
-产物位于 `dist/CampusLogin.exe`。
+产物位于 `dist/CampusLogin.exe`。再编译安装包（需安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，语言文件已放在 `installer/` 下）：
+
+```bash
+"E:\Inno Setup 6\ISCC.exe" installer\CampusLogin.iss
+```
+
+产物位于 `dist/CampusLogin-Setup.exe`。
 
 ## 🔒 安全与限制
 

@@ -9,7 +9,7 @@ import os
 import sys
 import threading
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import messagebox
 
 # 配置与日志目录由核心模块统一决定: 源码运行用脚本目录, exe 运行用 exe 所在目录
 BASE_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -92,39 +92,20 @@ class App:
         # windowed 模式下 Tk 回调异常默认被吞掉, 必须接到日志里
         root.report_callback_exception = self._tk_error
 
-        self._setup_styles()
         self._build_ui()
         self._fit_window()
         self._load_cfg()
         self._refresh_status()
-        # 打开即自动开启守护, 双击应用就进入保护状态
         self.root.after(800, self._auto_start_daemon)
-        # 每 15 秒自动刷新状态
-        self.root.after(15000, self._auto_refresh)
+        self.root.after(self.check_interval * 1000, self._auto_refresh)
 
     def _tk_error(self, exc, val, tb):
         core.log.error("Tk 回调异常: %s", val, exc_info=(exc, val, tb))
 
-    def _setup_styles(self):
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure(
-            "Accent.Horizontal.TProgressbar",
-            troughcolor="#E2E8F0",
-            background=C_PRIMARY,
-            bordercolor="#E2E8F0",
-            lightcolor=C_PRIMARY,
-            darkcolor=C_PRIMARY,
-            thickness=5,
-        )
-
     def _fit_window(self):
         self.root.update_idletasks()
         w = max(436, self.root.winfo_reqwidth() + 4)
-        h = max(476, self.root.winfo_reqheight() + 4)
+        h = self.root.winfo_reqheight() + 4
         self.root.geometry("%dx%d" % (w, h))
         self.root.resizable(False, False)
 
@@ -144,16 +125,6 @@ class App:
         btn.bind("<Enter>", lambda _e: btn.cget("state") == "normal" and btn.config(bg=hover))
         btn.bind("<Leave>", lambda _e: btn.cget("state") == "normal" and btn.config(bg=bg))
         return wrap, btn
-
-    def _progress_start(self):
-        self.progress.config(mode="indeterminate")
-        self.progress.start(12)
-
-    def _progress_stop(self):
-        # indeterminate 模式下 stop() 会把进度块停在原地, 看起来像卡死,
-        # 切回 determinate 清空才能真正归零
-        self.progress.stop()
-        self.progress.config(mode="determinate", value=0)
 
     def _auto_start_daemon(self):
         try:
@@ -187,25 +158,17 @@ class App:
         top_row = tk.Frame(card_status, bg=C_CARD)
         top_row.pack(fill="x")
 
-        title_box = tk.Frame(top_row, bg=C_CARD)
-        title_box.pack(side="left", anchor="w")
-        tk.Label(title_box, text="DGUT 校园网", font=FONT_TITLE, bg=C_CARD, fg=C_TEXT).pack(anchor="w")
-        tk.Label(title_box, text="eportal 无浏览器自动认证", font=FONT_SMALL, bg=C_CARD, fg=C_MUTED).pack(anchor="w")
+        tk.Label(top_row, text="DGUT 校园网", font=FONT_TITLE, bg=C_CARD, fg=C_TEXT).pack(side="left")
 
         self.lbl_status = tk.Label(
             top_row, text="◌ 检测中...", font=FONT_STATUS,
             bg=C_WAIT_BG, fg=C_WAIT_FG, padx=10, pady=4)
-        self.lbl_status.pack(side="right", anchor="ne")
+        self.lbl_status.pack(side="right")
 
         self.lbl_detail = tk.Label(
             card_status, text="正在检查网络连接...", font=FONT_BODY,
             bg=C_CARD, fg=C_SUB, anchor="w", justify="left", wraplength=372)
-        self.lbl_detail.pack(fill="x", pady=(10, 8))
-
-        self.progress = ttk.Progressbar(
-            card_status, mode="indeterminate", style="Accent.Horizontal.TProgressbar")
-        self.progress.pack(fill="x")
-        self._progress_stop()
+        self.lbl_detail.pack(fill="x", pady=(10, 0))
 
         # 操作区
         frm_btn = tk.Frame(outer, bg=C_BG)
@@ -257,7 +220,7 @@ class App:
 
         self.var_autostart = tk.BooleanVar(value=False)
         self.chk_autostart = tk.Checkbutton(
-            card_acct, text="开机自动启动（登录 Windows 后静默驻留）",
+            card_acct, text="开机自动启动",
             variable=self.var_autostart, font=FONT_BODY, bg=C_CARD, fg=C_TEXT,
             activebackground=C_CARD, selectcolor=C_CARD, cursor="hand2",
             command=self._toggle_autostart)
@@ -318,16 +281,16 @@ class App:
 
     # ---------- 状态检测 ----------
     def _auto_refresh(self):
-        if not self.testing:
+        # 守护在跑时每轮检测都会回填状态, 这里不再另起一轮探测
+        if not (self.testing or (self.daemon_thread and self.daemon_thread.is_alive())):
             self._refresh_status()
-        self.root.after(15000, self._auto_refresh)
+        self.root.after(self.check_interval * 1000, self._auto_refresh)
 
     def _refresh_status(self):
         if self.checking or self.testing:
             return
         self.checking = True
         self.lbl_status.config(text="◌ 检测中...", bg=C_WAIT_BG, fg=C_WAIT_FG)
-        self._progress_start()
         self.btn_check.config(state="disabled")
 
         def worker():
@@ -340,8 +303,6 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_status(self, online, loc):
-        if not self.testing:
-            self._progress_stop()
         self.btn_check.config(state="normal")
         self.checking = False
         if online:
@@ -369,7 +330,6 @@ class App:
             return
         self.btn_login.config(state="disabled")
         self.lbl_detail.config(text="正在提交认证表单...")
-        self._progress_start()
 
         def worker():
             try:
@@ -382,7 +342,6 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_login(self, ok):
-        self._progress_stop()
         self.btn_login.config(state="normal")
         if ok:
             self.lbl_detail.config(text="登录成功!")
@@ -411,7 +370,6 @@ class App:
         self.testing = True
         self._set_test_controls(False)
         self.lbl_detail.config(text="正在检查当前网络状态...")
-        self._progress_start()
 
         def probe_worker():
             try:
@@ -434,7 +392,6 @@ class App:
             )
             if choice is None:
                 self.testing = False
-                self._progress_stop()
                 self._set_test_controls(True)
                 self.lbl_detail.config(text="已取消断网测试")
                 return
@@ -456,7 +413,6 @@ class App:
 
     def _apply_test(self, ok, msg):
         self.testing = False
-        self._progress_stop()
         self._set_test_controls(True)
         self.lbl_detail.config(text=msg)
         if ok:
