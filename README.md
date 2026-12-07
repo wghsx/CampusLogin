@@ -7,6 +7,7 @@
 **东莞理工学院（DGUT）校园网自动重连工具 · 无浏览器 eportal RSA 加密直连**
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](https://github.com/wghsx/CampusLogin)
+[![Release](https://img.shields.io/github/v/release/wghsx/CampusLogin?style=flat-square&color=2563EB)](https://github.com/wghsx/CampusLogin/releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Auth](https://img.shields.io/badge/Portal-eportal%20RSA-16A34A?style=flat-square)](https://github.com/wghsx/CampusLogin)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
@@ -49,9 +50,10 @@
 
 ### 方式一：直接使用打包版（推荐）
 
-1. 将 `CampusLogin.exe` 放到固定、可写的目录（例如 `D:\Tools\CampusLogin\`，请勿放在 `C:\Program Files` 等只读目录）
-2. 双击打开，在「账号设置」中填入学号与校园网密码（程序打开即自动进入守护状态）
-3. 如需开机后台驻留，勾选「开机自动启动」即可
+1. 前往 [Releases 页面](https://github.com/wghsx/CampusLogin/releases/latest) 下载最新版（可直接下载 [CampusLogin.exe](https://github.com/wghsx/CampusLogin/releases/latest/download/CampusLogin.exe) 或便携压缩包）
+2. 将 `CampusLogin.exe` 放到固定、可写的目录（例如 `D:\Tools\CampusLogin\`，请勿放在 `C:\Program Files` 等只读目录）
+3. 双击打开，在「账号设置」中填入学号与校园网密码（程序打开即自动进入守护状态）
+4. 如需开机后台驻留，勾选「开机自动启动」即可
 
 > [!TIP]
 > 首次配置完成后，建议点击一次「断网测试」验证整条链路。当前处于在线状态时，可选择**仅做不断网自检**，或**主动向门户下线并实测真实重连**。
