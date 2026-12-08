@@ -12,23 +12,13 @@
 [![Auth](https://img.shields.io/badge/Portal-eportal%20RSA-16A34A?style=flat-square)](https://github.com/wghsx/CampusLogin)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
-[核心特性](#-核心特性) · [界面预览](#-界面预览) · [快速开始](#-快速开始) · [认证流程](#-认证流程) · [踩坑实录](#-踩坑实录) · [常见问题](#-常见问题)
+[核心特性](#-核心特性) · [界面预览](#-界面预览) · [快速开始](#-快速开始) · [认证流程](#-认证流程) · [常见问题](#-常见问题)
 
 </div>
 
 ---
 
 断网后自动探测门户劫持、拉取公钥加密并提交认证，全程不依赖浏览器与第三方库（纯 Python 标准库实现）。
-
-## 为什么需要它
-
-东莞理工学院门户 `login.dgut.edu.cn` 并不是普通的明文表单，直接用脚本 POST 明文密码永远登不上，原因在于前端 `security.js` 做了三步特殊处理：
-
-1. **拼接与倒序**：先把 `密码 + ">" + 设备 MAC` 拼成字符串，再整体字符倒序
-2. **裸 RSA 加密**：用门户 `pageInfo` 下发的公钥模数/指数做**无填充（unpadded）裸 RSA** 运算，按 16-bit 小端合成大整数，并非标准 PKCS#1
-3. **双重编码**：表单每个字段都要做两次 `encodeURIComponent`
-
-明文提交时，门户会统一返回「用户不存在或者密码错误」，很容易误以为是密码输错，实际上只是没走门户这套加密逻辑。
 
 ## ✨ 核心特性
 
@@ -115,42 +105,6 @@ flowchart LR
     F -->|触发验证码| D
 ```
 
-## 🧪 踩坑实录
-
-<details>
-<summary><strong>1. 必须绕过系统代理与旧式 TLS 握手</strong></summary>
-
-- **必须绕过系统代理**：门户劫持只对直连请求生效。本机开着 Clash 等代理工具时，探测请求会被代理接管，永远看不到重定向参数。代码里强制使用 `ProxyHandler({})` 并清理 `*_PROXY` 环境变量。
-- **TLS 需放宽安全级别**：门户 HTTPS 仍使用老旧加密套件，Python 默认上下文会握手失败，需显式配置 `set_ciphers("DEFAULT@SECLEVEL=1")`。
-- **queryString 必须现抓**：过期参数会报错「WEB认证设备未注册」。断网后程序会依次探测多个劫持点，同时解析 `302 Location`、`meta refresh`、`JS 跳转` 与内嵌 `queryString` 变量。
-- **在线判定从严**：只有 `generate_204` 类接口返回 `204`（或预期原文）才算真正联网，防止离线劫持页面返回 `200` 造成误判。
-
-</details>
-
-<details>
-<summary><strong>2. 图形验证码机制实测（2026-12-04，DGUT 门户）</strong></summary>
-
-| 观察项 | 实测结论 |
-|---|---|
-| 触发阈值 | 同一会话连续 **3 次**认证失败 |
-| 零成本探针 | `pageInfo` 返回的 `validCodeUrl`，只读查询不累加失败次数 |
-| 作用域 | **会话级**，标记绑定在 `JSESSIONID` Cookie 上 |
-| 同会话等待 | 实测盯等 **13 分钟**仍未自动清除 |
-| 换新会话 | 清空 Cookie 重建会话后，`validCodeUrl` 立即变回空 |
-
-因此程序在识别到验证码后，会立即调用 `reset_session()` 重建会话；首次仅冷却 60 秒，只有撞上按 IP 记录的硬限制时才按指数退避拉长到 `captcha_cooldown`。
-
-</details>
-
-<details>
-<summary><strong>3. 反直觉细节：在线状态下门户不校验密码</strong></summary>
-
-只要本机 IP 与学号已经在线，向门户登录接口提交**任意错误密码甚至假 MAC**，服务端都会直接返回 `result=success`。因此「在线状态下测一次登录接口」无法验证密码正确性，只能在真断网（或主动下线后）实测。
-
-另外有个排查加密是否生效的小技巧：拿不存在的学号配合加密后的密文提交，返回「密码错误」说明服务端成功解出了密文；返回「当前设备已存在在线用户」则说明解密失败、退回了设备检查分支。
-
-</details>
-
 ## ❓ 常见问题
 
 | 现象 | 原因与处理方式 |
@@ -175,11 +129,6 @@ pyinstaller CampusLogin.spec --noconfirm
 ```
 
 产物位于 `dist/CampusLogin-Setup.exe`。
-
-## 🔒 安全与限制
-
-- **明文凭据提醒**：`config.json` 以明文保存校园网密码以便开机自动重连。公用电脑使用后请删除 `config.json` 与 `last_query_string.txt`，切勿将其提交到任何仓库（`.gitignore` 已默认排除）。
-- **适用范围**：当前适配东莞理工学院（`login.dgut.edu.cn`）与 Windows 平台（开机自启依赖 Windows 注册表）；其他高校 eportal 系统需自行核对 `portal_host` 与加密参数。
 
 ## 📄 开源协议
 
